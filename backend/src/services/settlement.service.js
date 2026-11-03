@@ -7,14 +7,20 @@ const { nextMonthOf } = require('../utils/date');
 // и CARRIED_OVER решения не трогает (пользователь мог уже отреагировать
 // раньше, если баланс было видно заранее).
 //
-//   баланс > 0 (переплата)  -> CARRIED_OVER сразу, без решения пользователя
+//   баланс > 0 (переплата)  -> OPEN, остаётся положительным балансом этого
+//                              месяца; в «к оплате» следующего НЕ переносится
+//                              (03.11.2026, по просьбе пользователя: «я сам
+//                              вычитаю эту сумму при оплате за новый месяц»).
+//                              Раньше было CARRIED_OVER автоматически.
 //   баланс < 0 (доплата)    -> OPEN, ждёт кнопку в боте
 //   баланс = 0              -> CLOSED
+//
+// OPEN пересчитывается при повторном закрытии — отметки, внесённые уже
+// после 20:00 последнего дня, попадут в баланс.
 //
 // Возвращает список специалистов с доплатой, ожидающих решения (для кнопок).
 async function closeMonth(year, month) {
   const report = await calculateMonthlyReconciliation(year, month);
-  const { year: carryYear, month: carryMonth } = nextMonthOf(year, month);
   const pendingDecisions = [];
 
   for (const row of report.rows) {
@@ -24,12 +30,7 @@ async function closeMonth(year, month) {
     if (row.balance === 0) {
       await SettlementModel.upsert(year, month, row.trainerId, { balance: 0, status: 'CLOSED' });
     } else if (row.balance > 0) {
-      await SettlementModel.upsert(year, month, row.trainerId, {
-        balance: row.balance,
-        status: 'CARRIED_OVER',
-        carriedToYear: carryYear,
-        carriedToMonth: carryMonth,
-      });
+      await SettlementModel.upsert(year, month, row.trainerId, { balance: row.balance, status: 'OPEN' });
     } else {
       await SettlementModel.upsert(year, month, row.trainerId, { balance: row.balance, status: 'OPEN' });
       pendingDecisions.push({ trainerId: row.trainerId, trainerName: row.trainerName, balance: row.balance });
