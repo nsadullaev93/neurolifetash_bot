@@ -82,7 +82,7 @@ async function start() {
 
   try {
     const { year, month } = nowYearMonth();
-    const result = await generateMonth(year, month);
+    const result = await generateMonth(year, month, { onlyIfEmpty: true });
     console.log(`Занятия на текущий месяц: создано ${result.created}, уже было ${result.skipped}`);
   } catch (err) {
     console.error('Не удалось сгенерировать занятия на текущий месяц:', err.message);

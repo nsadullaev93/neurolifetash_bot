@@ -383,7 +383,7 @@ function startReminderJobs(bot) {
     async () => {
       try {
         const { year, month } = nowYearMonth();
-        await generateMonth(year, month);
+        await generateMonth(year, month, { onlyIfEmpty: true });
       } catch (err) {
         await notifyOwnerOfError(bot, 'автогенерация занятий месяца', err);
       }

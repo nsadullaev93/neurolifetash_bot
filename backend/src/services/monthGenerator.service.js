@@ -34,12 +34,23 @@ async function pausesByTrainerForMonth(year, month) {
 // regenerateFromDate (the admin's "Применить изменения с даты" button) is
 // for, and it is untouched by this guard; this one only protects the
 // unattended automatic path from doing it by accident.
-async function generateMonth(year, month) {
+//
+// onlyIfEmpty (автоматические вызовы — ночной cron и старт процесса,
+// 03.11.2026): месяц, где уже есть хоть одно занятие, не трогается вовсе.
+// Иначе занятия, удалённые вручную в «Занятиях» (Мисс Лю в ноябре заменили
+// «Иголками»), возвращались бы по шаблону следующей же ночью. Пустой месяц
+// генерируется целиком, включая уже прошедшие дни (сервер мог проспать
+// 00:05 первого числа) — затирать там нечего. Кнопка «Генерация месяца» в
+// Admin Panel по-прежнему досоздаёт недостающее с сегодняшнего дня.
+async function generateMonth(year, month, { onlyIfEmpty = false } = {}) {
   const childId = await getChildId();
+  const existingCount = await prisma.session.count({ where: { childId, year, month } });
+  if (onlyIfEmpty && existingCount > 0) return { created: 0, skipped: existingCount };
+
   const slots = await ScheduleSlotModel.listActive();
   const closedDays = await ClosedDayModel.listForMonth(year, month);
   const closedSet = new Set(closedDays.map((c) => c.date.toISOString().slice(0, 10)));
-  const monthDates = getMonthDateList(year, month).filter((d) => d >= todayDateOnly());
+  const monthDates = getMonthDateList(year, month).filter((d) => existingCount === 0 || d >= todayDateOnly());
   const pausesByTrainer = await pausesByTrainerForMonth(year, month);
 
   let created = 0;

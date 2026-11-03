@@ -7,6 +7,8 @@ const TrainerPauseModel = require('../models/TrainerPause');
 const { getMonthDateList, isoWeekday, prevMonthOf } = require('../utils/date');
 const { isPausedOn, isBeforeStart } = require('../utils/trainerPause');
 const { computePaymentStatus } = require('../utils/paymentStatus');
+const prisma = require('../database/connection');
+const { getChildId } = require('../utils/scope');
 
 // Перенесённые расчёты ПРЕДЫДУЩЕГО месяца (ТЗ v2, §2.7, §2.9). Переплата
 // (balance > 0) уменьшает "к оплате", доплата, которую решили добавить
@@ -38,7 +40,27 @@ async function monthPlanContext(year, month) {
     if (!pausesByTrainer.has(p.trainerId)) pausesByTrainer.set(p.trainerId, []);
     pausesByTrainer.get(p.trainerId).push(p);
   }
-  return { closedSet, monthDates, pausesByTrainer };
+  const sessionPlanByTrainer = await sessionPlanForMonth(year, month);
+  return { closedSet, monthDates, pausesByTrainer, sessionPlanByTrainer };
+}
+
+// План по реальным занятиям месяца (03.11.2026): занятия, удалённые или
+// добавленные вручную в «Занятиях», должны влиять на «к оплате» — раньше
+// план брался только из шаблона, и удалённые занятия Мисс Лю продолжали
+// считаться, а 10 «Иголок», добавленных вручную без слота в шаблоне, давали 0.
+// CLOSED_DAY (центр закрыт) и MAKEUP (отработка расходует уже оплаченный
+// слот) в план не входят. null — занятия месяца ещё не созданы (будущий
+// месяц), тогда план считается по шаблону.
+async function sessionPlanForMonth(year, month) {
+  const childId = await getChildId();
+  const total = await prisma.session.count({ where: { childId, year, month } });
+  if (total === 0) return null;
+  const groups = await prisma.session.groupBy({
+    by: ['plannedTrainerId'],
+    where: { childId, year, month, status: { notIn: ['CLOSED_DAY', 'MAKEUP'] } },
+    _count: { _all: true },
+  });
+  return new Map(groups.map((g) => [g.plannedTrainerId, g._count._all]));
 }
 
 // Plan = number of (day, slot) matches from the schedule template in the
@@ -46,7 +68,9 @@ async function monthPlanContext(year, month) {
 // specialist (отпуск и т.п. — §2.7.1) and days before the specialist's
 // startDate (замена с середины месяца — иначе план считался за весь месяц,
 // 21.10.2026).
-function planForTrainer(trainer, { closedSet, monthDates, pausesByTrainer }) {
+function planForTrainer(trainer, { closedSet, monthDates, pausesByTrainer, sessionPlanByTrainer }) {
+  if (sessionPlanByTrainer) return sessionPlanByTrainer.get(trainer.id) ?? 0;
+
   const activeSlots = trainer.slots.filter((s) => s.isActive);
   const trainerPauses = pausesByTrainer.get(trainer.id) || [];
   let plan = 0;
@@ -125,13 +149,20 @@ async function calculatePaymentStatus(year, month) {
   const payments = await PaymentModel.listForMonth(year, month);
 
   const paidByTrainer = new Map();
+  const paidSessionsByTrainer = new Map();
   for (const p of payments) {
     paidByTrainer.set(p.trainerId, (paidByTrainer.get(p.trainerId) || 0) + p.totalAmount);
+    paidSessionsByTrainer.set(p.trainerId, (paidSessionsByTrainer.get(p.trainerId) || 0) + p.paidSessions);
   }
 
   const rows = forecast.breakdown.map((b) => {
     const paidAmount = paidByTrainer.get(b.trainerId) || 0;
-    const status = computePaymentStatus(b.amount, paidAmount);
+    // Оплачены все занятия плана — значит оплачено, даже если сумма меньше
+    // «план × полная ставка»: скидка 10% (§2.10.1) уменьшает сумму, но не
+    // число занятий (03.11.2026: Усмон, 22 занятия со скидкой, висел
+    // «Частично»).
+    const allSessionsPaid = b.plan > 0 && (paidSessionsByTrainer.get(b.trainerId) || 0) >= b.plan;
+    const status = allSessionsPaid ? 'PAID' : computePaymentStatus(b.amount, paidAmount);
     return {
       trainerId: b.trainerId,
       trainerName: b.trainerName,
@@ -141,7 +172,7 @@ async function calculatePaymentStatus(year, month) {
       rate: b.rate,
       carryBalance: b.carryBalance,
       paidAmount,
-      remaining: Math.max(b.amount - paidAmount, 0),
+      remaining: status === 'PAID' ? 0 : Math.max(b.amount - paidAmount, 0),
       status,
     };
   });
