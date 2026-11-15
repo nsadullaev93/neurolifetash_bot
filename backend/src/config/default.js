@@ -18,6 +18,11 @@ module.exports = {
   externalUrl: process.env.RENDER_EXTERNAL_URL || process.env.SELF_URL || null,
   selfPingEnabled: (process.env.SELF_PING_ENABLED || 'true').toLowerCase() === 'true',
 
+  // Чат-чекины интерактивной карточкой (HTML-виджет Telegram, Bot API 10.4)
+  // вместо текста с кнопками. Выключено, пока карточку не проверили на
+  // телефоне через /widgetdemo; включается CHECKIN_WIDGETS=true на Render.
+  checkinWidgets: (process.env.CHECKIN_WIDGETS || 'false').toLowerCase() === 'true',
+
   // Список разрешённых Telegram ID через запятую, например "111111111,222222222".
   // Свой ID можно узнать командой /myid у бота. Если переменная не задана —
   // доступ не ограничен (как было раньше) — заполните её, чтобы закрыть доступ

@@ -10,6 +10,7 @@ const SettlementModel = require('../models/Settlement');
 const HolidayModel = require('../models/Holiday');
 const ClosedDayModel = require('../models/ClosedDay');
 const FamilyMemberModel = require('../models/FamilyMember');
+const TrainerModel = require('../models/Trainer');
 const InviteModel = require('../models/Invite');
 const { resolveAccess, isAllowedTelegramId } = require('../utils/access');
 const conversationState = require('../utils/conversationState');
@@ -982,6 +983,26 @@ function setupBot(bot) {
     return sessions.filter((s) => s.status === 'PLANNED' && s.startTime > hm);
   }
 
+  // Вопрос-подтверждение «Сегодня не идём» отдельным сообщением — общий для
+  // кнопки текстового чекина и для чекина-виджета. Возвращает число
+  // затронутых занятий (0 — ничего не отправлено, отмечать нечего).
+  async function sendBulkAbsentPrompt(chatId) {
+    const sessions = await SessionModel.listForDate(todayDateOnly());
+    const upcoming = stillUpcoming(sessions);
+    if (upcoming.length === 0) return 0;
+
+    const list = upcoming.map((s) => `${s.startTime} — ${s.plannedTrainer.name}`).join(', ');
+    await bot.telegram.sendMessage(
+      chatId,
+      `Отметить «ребёнок отсутствовал» на ${upcoming.length} занятий, которые ещё не начались: ${list}?`,
+      Markup.inlineKeyboard([
+        [Markup.button.callback('Да, все не идём', 'checkin_bulk_absent_confirm')],
+        [Markup.button.callback('Отмена', 'checkin_bulk_absent_cancel')],
+      ]),
+    );
+    return upcoming.length;
+  }
+
   // «Сегодня не идём» — из первого сообщения дня. Раньше отмечало одним
   // нажатием сразу все ещё не отмеченные занятия дня без подтверждения —
   // теперь сначала показывает, сколько занятий и какие именно затронет, и
@@ -990,23 +1011,144 @@ function setupBot(bot) {
     const { status } = await resolveAccess(ctx.from);
     if (status !== 'approved') return ctx.answerCbQuery();
 
-    const today = todayDateOnly();
-    const sessions = await SessionModel.listForDate(today);
-    const upcoming = stillUpcoming(sessions);
-
-    if (upcoming.length === 0) {
+    if ((await sendBulkAbsentPrompt(ctx.chat.id)) === 0) {
       return ctx.answerCbQuery('Незапланированных ещё занятий сегодня не осталось', { show_alert: true });
     }
-
-    const list = upcoming.map((s) => `${s.startTime} — ${s.plannedTrainer.name}`).join(', ');
-    await ctx.reply(
-      `Отметить «ребёнок отсутствовал» на ${upcoming.length} занятий, которые ещё не начались: ${list}?`,
-      Markup.inlineKeyboard([
-        [Markup.button.callback('Да, все не идём', 'checkin_bulk_absent_confirm')],
-        [Markup.button.callback('Отмена', 'checkin_bulk_absent_cancel')],
-      ]),
-    );
     await ctx.answerCbQuery();
+  });
+
+  // ---------- Чекин-виджет (Bot API 10.4), см. checkin.service.js ----------
+  //
+  // Нажатие внутри карточки приходит как update.widget_query с данными
+  // вида «d:<id>:<rev>» (было), «n:<id>:<причина>:<rev>» (не было),
+  // «o:<id>:<специалист>:<rev>» (провёл другой), «b:<id>» (сегодня не
+  // идём). Логика та же, что у кнопок текстового чекина выше, включая
+  // токен ревизии против гонки двух отвечающих. Ответить на запрос нужно
+  // в течение 15 секунд, поэтому answerWidgetQuery — сразу после записи в
+  // базу, а обновление копий у остальных членов семьи — уже после.
+  // Занятие с id 0 — демо-карточка из /widgetdemo: в базу ничего не пишется.
+
+  function demoSession(status = 'PLANNED', actualTrainer = null) {
+    return {
+      id: 0,
+      updatedAt: new Date(0),
+      startTime: '16:40',
+      endTime: '17:20',
+      date: todayDateOnly(),
+      status,
+      plannedTrainer: { id: -1, name: 'Усмон (демо)' },
+      actualTrainer,
+    };
+  }
+
+  async function handleDemoWidgetQuery(q, parts, chatId, member) {
+    const answer = (payload) => checkin.answerWidgetQuery(bot, q.id, payload);
+    const [kind] = parts;
+    if (kind === 'b') {
+      await answer({});
+      await bot.telegram.sendMessage(chatId, 'Это демо — «Сегодня не идём» здесь ничего не отмечает.');
+      return;
+    }
+    const trainers = await TrainerModel.listAll({ onlyActive: true });
+    let session;
+    if (kind === 'd') session = demoSession('COMPLETED');
+    else if (kind === 'n') session = demoSession(checkin.REASON_STATUS[checkin.WIDGET_REASON_KEYS[parts[2]]] || 'CHILD_ABSENT');
+    else if (kind === 'o') session = demoSession('COMPLETED', trainers.find((t) => t.id === Number(parts[2])) || null);
+    else return answer({ e: 'bad' });
+    await answer({ ok: 1 });
+    if (q.message_id) {
+      const chatData = await checkin.widgetState(session, { actorName: member?.displayName, trainers });
+      await checkin.editWidgetData(bot, chatId, q.message_id, chatData);
+    }
+  }
+
+  async function handleWidgetQuery(q) {
+    const answer = (payload) => checkin.answerWidgetQuery(bot, q.id, payload);
+    const { status, user } = await resolveAccess(q.from);
+    if (status !== 'approved') return answer({ e: 'access' });
+
+    const parts = String(q.data || '').split(':');
+    const [kind, rawId] = parts;
+    const sessionId = Number(rawId);
+    const chatId = q.chat?.id ?? q.from.id;
+    const member = await FamilyMemberModel.findByUserId(user.id);
+
+    if (sessionId === 0) return handleDemoWidgetQuery(q, parts, chatId, member);
+
+    if (kind === 'b') {
+      const count = await sendBulkAbsentPrompt(chatId);
+      return answer(count === 0 ? { e: 'none' } : {});
+    }
+
+    const existing = await SessionModel.findById(sessionId);
+    if (!existing) return answer({ e: 'gone' });
+
+    // Кто-то из семьи уже ответил — не перезаписываем, а показываем
+    // нажавшему актуальную отметку.
+    if (checkin.rev(existing) !== parts[parts.length - 1]) {
+      await answer({ e: 'stale' });
+      if (q.message_id) {
+        const actor = existing.markedByUserId ? await FamilyMemberModel.findByUserId(existing.markedByUserId) : null;
+        const chatData = await checkin.widgetState(existing, { actorName: actor?.displayName });
+        await checkin.editWidgetData(bot, chatId, q.message_id, chatData);
+      }
+      return;
+    }
+
+    let data;
+    if (kind === 'd') {
+      data = { status: 'COMPLETED', actualTrainerId: null };
+    } else if (kind === 'n') {
+      const newStatus = checkin.REASON_STATUS[checkin.WIDGET_REASON_KEYS[parts[2]]];
+      if (!newStatus) return answer({ e: 'bad' });
+      data = { status: newStatus, actualTrainerId: null };
+    } else if (kind === 'o') {
+      const trainer = await TrainerModel.findById(Number(parts[2]));
+      if (!trainer) return answer({ e: 'bad' });
+      data = { status: 'COMPLETED', actualTrainerId: trainer.id };
+    } else {
+      return answer({ e: 'bad' });
+    }
+
+    const updated = await SessionModel.update(sessionId, { ...data, markedByUserId: user.id, markedAt: new Date() });
+    await logAudit('Session', sessionId, 'update', existing, updated, user.id);
+    await answer({ ok: 1 });
+    await checkin.updateAllCopies(
+      bot,
+      sessionId,
+      checkin.resultText(updated, member?.displayName),
+      checkin.changeKeyboard(sessionId),
+    );
+  }
+
+  bot.use(async (ctx, next) => {
+    const q = ctx.update.widget_query;
+    if (!q) return next();
+    try {
+      await handleWidgetQuery(q);
+    } catch (err) {
+      console.error('Ошибка обработки нажатия в чекин-виджете:', err.message);
+      await checkin.answerWidgetQuery(bot, q.id, { e: 'fail' }).catch(() => {});
+    }
+  });
+
+  // Демо-карточка нового чекина — посмотреть и понажать на телефоне, ничего
+  // не меняя в журнале. Работает независимо от CHECKIN_WIDGETS.
+  bot.command('widgetdemo', async (ctx) => {
+    const { status } = await resolveAccess(ctx.from);
+    if (status !== 'approved') return;
+    try {
+      const chatData = await checkin.widgetState(demoSession(), { bulk: true });
+      await bot.telegram.callApi('sendWidget', {
+        chat_id: ctx.chat.id,
+        html: checkin.WIDGET_HTML,
+        chat_data: chatData,
+        allow_queries: true,
+        caption: 'Демо новой карточки чекина — нажатия ничего не меняют в журнале.',
+      });
+    } catch (err) {
+      await ctx.reply(`Не удалось отправить карточку: ${err.message}`);
+    }
   });
 
   bot.action('checkin_bulk_absent_cancel', async (ctx) => {

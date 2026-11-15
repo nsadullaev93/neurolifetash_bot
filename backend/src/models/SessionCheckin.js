@@ -9,9 +9,9 @@ async function existsForSession(sessionId) {
   return !!found;
 }
 
-async function create(sessionId, userId, chatId, messageId) {
+async function create(sessionId, userId, chatId, messageId, isWidget = false) {
   return prisma.sessionCheckin.create({
-    data: { sessionId: Number(sessionId), userId, chatId: BigInt(chatId), messageId },
+    data: { sessionId: Number(sessionId), userId, chatId: BigInt(chatId), messageId, isWidget },
   });
 }
 

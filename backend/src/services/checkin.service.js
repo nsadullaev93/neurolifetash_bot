@@ -1,4 +1,7 @@
+const fs = require('fs');
+const path = require('path');
 const { Markup } = require('telegraf');
+const config = require('../config/default');
 const SessionModel = require('../models/Session');
 const SessionCheckinModel = require('../models/SessionCheckin');
 const FamilyMemberModel = require('../models/FamilyMember');
@@ -49,21 +52,22 @@ function questionKeyboard(sessionId, includeBulkButton, revToken) {
   return Markup.inlineKeyboard(rows);
 }
 
+const REASON_LABELS = {
+  TRAINER_ABSENT: 'специалист отсутствовал',
+  CHILD_SICK_NO_CERT: 'болезнь',
+  CHILD_SICK_CERT: 'болезнь',
+  CLOSED_DAY: 'праздник',
+  RESCHEDULED: 'перенос',
+  CHILD_ABSENT: 'без причины',
+};
+
 function resultText(session, actorName) {
   const trainer = session.actualTrainer || session.plannedTrainer;
   const who = actorName ? ` · отметил(а) ${actorName}` : '';
   if (session.status === 'COMPLETED' || session.status === 'MAKEUP') {
     return `✅ ${trainer.name}, ${session.startTime} — было${who}`;
   }
-  const reasonLabels = {
-    TRAINER_ABSENT: 'специалист отсутствовал',
-    CHILD_SICK_NO_CERT: 'болезнь',
-    CHILD_SICK_CERT: 'болезнь',
-    CLOSED_DAY: 'праздник',
-    RESCHEDULED: 'перенос',
-    CHILD_ABSENT: 'без причины',
-  };
-  const reason = reasonLabels[session.status];
+  const reason = REASON_LABELS[session.status];
   const reasonPart = reason ? ` (${reason})` : '';
   return `❌ ${trainer.name}, ${session.startTime} — не было${reasonPart}${who}`;
 }
@@ -89,14 +93,84 @@ async function otherTrainerKeyboard(sessionId, revToken) {
   );
 }
 
+// ---------- Чекин-виджет (Bot API 10.4, HTML-виджеты в сообщениях) ----------
+//
+// Вместо текста с inline-кнопками — интерактивная карточка прямо в
+// сообщении (15.11.2026, по просьбе пользователя). HTML один на все чекины
+// (src/widgets/checkin.html), конкретное занятие и его отметка — в
+// chat_data (JSON до 1024 байт). Нажатие в виджете приходит боту как
+// widget_query (обработчик — botController.js), бот меняет Session и
+// обновляет chat_data во ВСЕХ копиях через editMessageWidgetData — виджет
+// перерисовывается сам по событию chatDataChanged. Telegraf 4.16 о
+// виджетах не знает, поэтому методы вызываются через telegram.callApi.
+// Пока CHECKIN_WIDGETS не включён, автоматические чекины уходят по-старому
+// текстом; /widgetdemo показывает демо-карточку без изменений в базе.
+const WIDGET_HTML = fs.readFileSync(path.join(__dirname, '../widgets/checkin.html'), 'utf8');
+
+// Короткие ключи причин в запросах виджета (данные запроса — до 64 байт).
+const WIDGET_REASON_KEYS = { sk: 'sick', ta: 'trainer_absent', hl: 'holiday', rs: 'reschedule', no: 'none' };
+
+function widgetStatusCode(status) {
+  if (status === 'PLANNED') return 'P';
+  return status === 'COMPLETED' || status === 'MAKEUP' ? 'D' : 'N';
+}
+
+async function widgetState(session, { actorName = null, bulk = false, trainers = null } = {}) {
+  const isBackdated = toDateOnly(session.date).getTime() !== todayDateOnly().getTime();
+  const others = trainers || (await TrainerModel.listAll({ onlyActive: true }));
+  const actual = session.actualTrainer && session.actualTrainer.id !== session.plannedTrainer.id ? session.actualTrainer : null;
+  return JSON.stringify({
+    s: session.id,
+    r: rev(session),
+    h: `${session.startTime}–${session.endTime}`,
+    n: session.plannedTrainer.name,
+    d: isBackdated ? formatDateShort(session.date) : '',
+    st: widgetStatusCode(session.status),
+    rs: REASON_LABELS[session.status] || '',
+    an: actual ? actual.name : '',
+    a: session.status === 'PLANNED' ? '' : actorName || '',
+    // «Провёл другой специалист» — без того, кого ждали по расписанию.
+    o: others.filter((t) => t.id !== session.plannedTrainer.id).map((t) => [t.id, t.name]),
+    b: bulk ? 1 : 0,
+  });
+}
+
+async function sendCheckinWidget(bot, chatId, session, chatData) {
+  return bot.telegram.callApi('sendWidget', {
+    chat_id: chatId,
+    html: WIDGET_HTML,
+    chat_data: chatData,
+    allow_queries: true,
+    // Клиенты без поддержки виджетов показывают сообщение как
+    // неподдерживаемое вложение с этой подписью.
+    caption: questionText(session),
+  });
+}
+
+async function editWidgetData(bot, chatId, messageId, chatData) {
+  return bot.telegram.callApi('editMessageWidgetData', { chat_id: chatId, message_id: messageId, chat_data: chatData });
+}
+
+async function answerWidgetQuery(bot, queryId, payload) {
+  return bot.telegram.callApi('answerWidgetQuery', { widget_query_id: queryId, data: JSON.stringify(payload) });
+}
+
 // Редактирует ВСЕ разосланные копии сообщения по этому занятию (у каждого
 // получателя своя) — ошибка на одной копии (удалили чат, заблокировали
-// бота) не должна прерывать остальные.
+// бота) не должна прерывать остальные. Копии-виджеты получают новый
+// chat_data из актуального состояния занятия, текстовые — text/keyboard.
 async function updateAllCopies(bot, sessionId, text, keyboard) {
   const checkins = await SessionCheckinModel.listForSession(sessionId);
+  let chatData = null;
+  if (checkins.some((c) => c.isWidget)) {
+    const session = await SessionModel.findById(sessionId);
+    const actor = session.markedByUserId ? await FamilyMemberModel.findByUserId(session.markedByUserId) : null;
+    chatData = await widgetState(session, { actorName: actor?.displayName });
+  }
   for (const c of checkins) {
     try {
-      await bot.telegram.editMessageText(Number(c.chatId), c.messageId, undefined, text, keyboard);
+      if (c.isWidget) await editWidgetData(bot, Number(c.chatId), c.messageId, chatData);
+      else await bot.telegram.editMessageText(Number(c.chatId), c.messageId, undefined, text, keyboard);
     } catch (err) {
       console.error(`Не удалось обновить чекин-сообщение (session ${sessionId}, chat ${c.chatId}):`, err.message);
     }
@@ -153,10 +227,24 @@ async function sendDueCheckins(bot) {
 
     const text = questionText(session);
     const keyboard = questionKeyboard(session.id, isFirstOfDay, rev(session));
+    const chatData = config.checkinWidgets ? await widgetState(session, { bulk: isFirstOfDay }) : null;
 
     for (const member of recipients) {
+      const chatId = Number(member.user.telegramId);
       try {
-        const sent = await bot.telegram.sendMessage(Number(member.user.telegramId), text, keyboard);
+        // Виджет — если включён; при любой ошибке Bot API (старый лимит,
+        // временный сбой) этот получатель всё равно получает чекин
+        // привычным текстом с кнопками.
+        if (chatData) {
+          try {
+            const sent = await sendCheckinWidget(bot, chatId, session, chatData);
+            await SessionCheckinModel.create(session.id, member.userId, member.user.telegramId, sent.message_id, true);
+            continue;
+          } catch (err) {
+            console.error(`Чекин-виджет не отправился (session ${session.id}, user ${member.userId}), шлю текстом:`, err.message);
+          }
+        }
+        const sent = await bot.telegram.sendMessage(chatId, text, keyboard);
         await SessionCheckinModel.create(session.id, member.userId, member.user.telegramId, sent.message_id);
       } catch (err) {
         console.error(`Не удалось отправить чекин (session ${session.id}, user ${member.userId}):`, err.message);
@@ -176,4 +264,10 @@ module.exports = {
   otherTrainerKeyboard,
   updateAllCopies,
   sendDueCheckins,
+  WIDGET_HTML,
+  WIDGET_REASON_KEYS,
+  widgetState,
+  sendCheckinWidget,
+  editWidgetData,
+  answerWidgetQuery,
 };

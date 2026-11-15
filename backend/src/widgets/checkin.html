@@ -1,0 +1,64 @@
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+#w{--t:#111827;--h:#6b7280;--b:#f3f4f6;--a:#2563eb;--at:#fff;--g:#15803d;--gb:#dcfce7;--r:#b91c1c;--rb:#fee2e2;--o:#ea7a30;
+font:15px -apple-system,system-ui,Roboto,sans-serif;color:var(--t);padding:14px}
+#w.dk{--t:#f3f4f6;--h:#9ca3af;--b:rgba(255,255,255,.08);--a:#4f8cff;--g:#4ade80;--gb:rgba(74,222,128,.14);--r:#f87171;--rb:rgba(248,113,113,.14)}
+.h{display:flex;align-items:center;gap:12px}
+.ic{width:42px;height:42px;border-radius:13px;background:var(--b);display:flex;align-items:center;justify-content:center;font-size:21px}
+.tt{font-weight:700;font-size:16px}
+.sb{color:var(--h);font-size:13px;margin-top:2px}
+.pg{display:flex;gap:6px;margin-top:14px}
+.pg i{flex:1;height:4px;border-radius:2px;background:var(--b)}
+.pg i.on{background:var(--o)}
+.pl{display:flex;margin-top:6px;color:var(--h);font-size:12px}
+.pl span{flex:1}
+.q{margin:14px 0 2px;font-weight:600}
+.bt{width:100%;padding:12px;border-radius:13px;background:var(--b);font-weight:600;text-align:center;margin-top:8px}
+.pr{background:var(--a);color:var(--at)}
+.ch{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.c{padding:9px 13px;border-radius:999px;background:var(--b);font-size:14px}
+.rs{margin-top:14px;padding:12px 14px;border-radius:13px;font-weight:600}
+.ok{background:var(--gb);color:var(--g)}
+.no{background:var(--rb);color:var(--r)}
+.rs div{font-weight:400;font-size:13px;margin-top:3px;opacity:.85}
+.lk{margin-top:12px;color:var(--a);font-size:14px;text-align:center}
+.er{margin-top:10px;color:var(--r);font-size:13px;text-align:center}
+.bz{opacity:.45}
+</style>
+<div id="w"></div>
+<script>
+var W=window.TelegramWidget,S={},V='q',B=0,E='';
+var R=[['sk','🤒 Болезнь'],['ta','👤 Специалиста не было'],['hl','🎉 Праздник'],['rs','📅 Перенос'],['no','Без причины']];
+function load(){try{S=JSON.parse(W.chatData||'{}')}catch(e){S={}}}
+function el(p,t,c,x,f){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;if(f)e.onclick=f;p.appendChild(e);return e}
+function go(v){V=v;E='';draw()}
+function buzz(k){try{W.HapticFeedback.notificationOccurred(k)}catch(e){}}
+function req(d){
+if(B)return;B=1;E='';draw();
+W.request(d).then(function(r){var o={};try{o=JSON.parse(r.result||'{}')}catch(e){}
+B=0;V='q';if(o.e){E=o.e=='stale'?'Уже отмечено другим участником семьи':'Не получилось, попробуйте ещё раз';buzz('error')}else buzz('success');draw()},
+function(){B=0;E='Нет связи с ботом, попробуйте ещё раз';buzz('error');draw()})}
+function draw(){
+var w=document.getElementById('w');w.className=W.colorScheme=='dark'?'dk':'';w.innerHTML='';
+var done=S.st=='D'||S.st=='N',ask=!done||V!='q',s=S.s+':',r=':'+S.r;
+var h=el(w,'div','h');el(h,'div','ic',S.st=='D'?'✅':S.st=='N'?'❌':'🕓');
+var hb=el(h,'div');el(hb,'div','tt',S.h+' · '+S.n);el(hb,'div','sb',S.d?'Занятие за '+S.d:'Сегодняшнее занятие');
+var pg=el(w,'div','pg');el(pg,'i','on');el(pg,'i',done||V!='q'?'on':'');el(pg,'i',done?'on':'');
+var pl=el(w,'div','pl');el(pl,'span',null,'Прошло');el(pl,'span',null,'Отметка');el(pl,'span',null,'Готово');
+var bx=el(w,'div',B?'bz':'');
+if(!ask){var ok=S.st=='D',c=el(bx,'div','rs '+(ok?'ok':'no'),ok?'Было'+(S.an?' · провёл(а) '+S.an:''):'Не было'+(S.rs?' · '+S.rs:''));
+if(S.a)el(c,'div',null,'отметил(а) '+S.a);el(bx,'div','bt',B?'Сохраняю…':'Изменить',function(){go('e')})}
+else if(V=='n'){el(bx,'div','q','Почему не было?');var ch=el(bx,'div','ch');
+R.forEach(function(x){el(ch,'div','c',x[1],function(){req('n:'+s+x[0]+r)})});el(bx,'div','lk','Назад',function(){go(done?'e':'q')})}
+else if(V=='o'){el(bx,'div','q','Кто провёл занятие?');var ch2=el(bx,'div','ch');
+(S.o||[]).forEach(function(x){el(ch2,'div','c',x[1],function(){req('o:'+s+x[0]+r)})});el(bx,'div','lk','Назад',function(){go(done?'e':'q')})}
+else{el(bx,'div','q',B?'Сохраняю…':'Занятие состоялось?');
+el(bx,'div','bt pr','✅ Было',function(){req('d:'+s+S.r)});
+el(bx,'div','bt','❌ Не было',function(){go('n')});
+el(bx,'div','bt','🔄 Провёл другой специалист',function(){go('o')});
+if(done)el(bx,'div','lk','Отмена',function(){go('q')});else if(S.b)el(bx,'div','lk','🏠 Сегодня не идём',function(){req('b:'+S.s)})}
+if(E)el(w,'div','er',E)}
+W.onEvent('chatDataChanged',function(){load();V='q';E='';draw()});
+W.onEvent('themeChanged',draw);
+load();draw();
+</script>

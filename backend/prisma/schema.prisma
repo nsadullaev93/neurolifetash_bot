@@ -292,6 +292,7 @@ model SessionCheckin {
   userId    Int
   chatId    BigInt // == User.telegramId, личный чат
   messageId Int // Telegram message_id, для editMessageText
+  isWidget  Boolean  @default(false) // чекин отправлен HTML-виджетом (Bot API 10.4), обновлять через editMessageWidgetData
   createdAt DateTime @default(now())
 
   @@unique([sessionId, userId])
