@@ -23,7 +23,7 @@ const { calculateForecast } = require('../services/forecast.service');
 const { getMonthlyReport, exportMonthlyXlsx } = require('../services/report.service');
 const { createBackup, restoreBackupTransaction } = require('../services/backup.service');
 const { logAudit, listRecent: listRecentAudit } = require('../utils/audit');
-const { validateBackupShape, parseStrictDateOnly } = require('../utils/validation');
+const { validateBackupShape, parseStrictDateOnly, parseJournalDate, JOURNAL_DATE_ERROR } = require('../utils/validation');
 const { serializeSession } = require('./sessionController');
 const { serializePayment } = require('./paymentController');
 const { nowYearMonth, dateOnly, todayDateOnly } = require('../utils/date');
@@ -388,13 +388,13 @@ async function listSessions(req, res, next) {
 async function createSession(req, res, next) {
   try {
     const { date, startTime, endTime, plannedTrainerId, status } = req.body;
-    const [y, m, d] = date.split('-').map(Number);
-    const dateValue = dateOnly(y, m, d);
+    const parsed = parseJournalDate(date);
+    if (!parsed) return res.status(400).json({ error: JOURNAL_DATE_ERROR });
 
     const created = await SessionModel.create({
-      date: dateValue,
-      year: y,
-      month: m,
+      date: parsed.date,
+      year: parsed.year,
+      month: parsed.month,
       startTime,
       endTime,
       plannedTrainerId: Number(plannedTrainerId),
@@ -531,10 +531,10 @@ async function listClosedDays(req, res, next) {
 async function createClosedDay(req, res, next) {
   try {
     const { date, title } = req.body;
-    const [y, m, d] = date.split('-').map(Number);
-    const dateValue = dateOnly(y, m, d);
+    const parsed = parseJournalDate(date);
+    if (!parsed) return res.status(400).json({ error: JOURNAL_DATE_ERROR });
 
-    const created = await ClosedDayModel.createAndCancelSessions(dateValue, title || 'Праздник');
+    const created = await ClosedDayModel.createAndCancelSessions(parsed.date, title || 'Праздник');
 
     res.status(201).json(created);
   } catch (err) {

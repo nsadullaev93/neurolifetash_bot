@@ -2,7 +2,23 @@
 // доступа к продакшен-Neon.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { validateBackupShape, parseStrictDateOnly } = require('../src/utils/validation');
+const { validateBackupShape, parseStrictDateOnly, parseJournalDate } = require('../src/utils/validation');
+
+test('parseJournalDate отклоняет двузначный год (случай 03.11.2026: «0026» → 1926)', () => {
+  const now = new Date('2026-12-05T00:00:00Z');
+  assert.equal(parseJournalDate('0026-11-04', now), null);
+  assert.equal(parseJournalDate('1926-11-04', now), null);
+  assert.equal(parseJournalDate('2028-01-01', now), null);
+  assert.equal(parseJournalDate('2026-02-30', now), null);
+});
+
+test('parseJournalDate принимает правдоподобную дату и отдаёт год и месяц', () => {
+  const r = parseJournalDate('2026-11-04', new Date('2026-12-05T00:00:00Z'));
+  assert.equal(r.year, 2026);
+  assert.equal(r.month, 11);
+  assert.equal(r.date.toISOString().slice(0, 10), '2026-11-04');
+  assert.ok(parseJournalDate('2027-01-15', new Date('2026-12-05T00:00:00Z')));
+});
 
 const validBackup = {
   version: 1,

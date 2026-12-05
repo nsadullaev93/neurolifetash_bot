@@ -43,4 +43,20 @@ function parseStrictDateOnly(date) {
   return parsed;
 }
 
-module.exports = { BACKUP_ARRAY_FIELDS, validateBackupShape, parseStrictDateOnly };
+// Дата занятия/закрытого дня, введённая вручную: строгий формат плюс
+// правдоподобный год. 03.11.2026 в форме «Добавить занятие вручную»
+// год набрали двумя цифрами — пришло «0026-11-04», Date.UTC превратил 26
+// в 1926, и занятие «Иголки» навсегда повисло «неотмеченным за прошлые
+// дни» в месяце, который календарь никогда не покажет. Возвращает
+// { date, year, month } или null.
+function parseJournalDate(value, now = new Date()) {
+  const date = parseStrictDateOnly(value);
+  if (!date) return null;
+  const year = date.getUTCFullYear();
+  if (year < 2020 || year > now.getUTCFullYear() + 1) return null;
+  return { date, year, month: date.getUTCMonth() + 1 };
+}
+
+const JOURNAL_DATE_ERROR = 'Неверная дата: нужен формат ДД.ММ.ГГГГ с полным годом (например, 2026)';
+
+module.exports = { BACKUP_ARRAY_FIELDS, validateBackupShape, parseStrictDateOnly, parseJournalDate, JOURNAL_DATE_ERROR };

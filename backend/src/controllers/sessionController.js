@@ -2,6 +2,7 @@ const SessionModel = require('../models/Session');
 const TrainerModel = require('../models/Trainer');
 const config = require('../config/default');
 const { logAudit } = require('../utils/audit');
+const { parseJournalDate, JOURNAL_DATE_ERROR } = require('../utils/validation');
 const { todayDateOnly, dateOnly, nowYearMonth, formatDateRu } = require('../utils/date');
 const { calculateMonthlyReconciliation } = require('../services/reconciliation.service');
 
@@ -173,13 +174,13 @@ async function createMakeup(req, res, next) {
     const trainer = trainerId ? await TrainerModel.findById(trainerId) : original.plannedTrainer;
     if (!trainer) return res.status(400).json({ error: 'Специалист не найден' });
 
-    const [y, m, d] = date.split('-').map(Number);
-    const makeupDate = dateOnly(y, m, d);
+    const parsed = parseJournalDate(date);
+    if (!parsed) return res.status(400).json({ error: JOURNAL_DATE_ERROR });
 
     const created = await SessionModel.create({
-      date: makeupDate,
-      year: y,
-      month: m,
+      date: parsed.date,
+      year: parsed.year,
+      month: parsed.month,
       startTime: startTime || original.startTime,
       endTime: endTime || original.endTime,
       plannedTrainerId: trainer.id,
