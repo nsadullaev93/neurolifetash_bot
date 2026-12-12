@@ -20,6 +20,7 @@ const { getChildName } = require('../utils/scope');
 const { prevMonthOf, dateOnly, daysInMonth } = require('../utils/date');
 const { getPeriodStats } = require('../services/stats.service');
 const checkin = require('../services/checkin.service');
+const dayCard = require('../services/checkinDayCard.service');
 const { logAudit } = require('../utils/audit');
 
 // Владелец семьи (ТЗ v2, §2.14) — источник истины теперь FamilyMember.role,
@@ -1148,6 +1149,118 @@ function setupBot(bot) {
       });
     } catch (err) {
       await ctx.reply(`Не удалось отправить карточку: ${err.message}`);
+    }
+  });
+
+  // ---------- Демо «карточки дня» (/checkindemo) ----------
+  //
+  // Все занятия дня в одном сообщении вместо отдельного на каждое
+  // (12.12.2026). Состояние демо — только в памяти процесса, в базу ничего
+  // не пишется; после перезапуска сервера старая демо-карточка просит
+  // прислать /checkindemo заново. Кнопка «⏭ Демо: …закончилось» показывает,
+  // как карточка будет «переезжать» вниз чата с уведомлением, когда
+  // заканчивается следующее занятие.
+  const dayDemos = new Map();
+
+  function newDemoDay() {
+    return {
+      dateLabel: `Демо · ${formatDateRu(todayDateOnly())}`,
+      note: 'Это демо — нажатия ничего не меняют в журнале.',
+      mode: 'main',
+      items: [
+        { time: '15:15', name: 'Ван', status: 'done', by: 'Shahnoza' },
+        { time: '16:40', name: 'Усмон', status: 'wait' },
+        { time: '17:20', name: 'Ли', status: 'future' },
+      ],
+    };
+  }
+
+  async function demoDayMarkup(day) {
+    const trainers = (await TrainerModel.listAll({ onlyActive: true })).map((t) => ({ id: t.id, name: t.name }));
+    const extraRows = [];
+    const next = day.items.find((i) => i.status === 'future');
+    if (next && !dayCard.currentItem(day)) {
+      extraRows.push([{ text: `⏭ Демо: занятие ${next.name} закончилось`, callback_data: 'cday:next' }]);
+    }
+    return { parse_mode: 'HTML', reply_markup: dayCard.dayCardKeyboard(day, 'cday', { trainers, extraRows }) };
+  }
+
+  function rememberDemo(chatId, messageId, day) {
+    dayDemos.set(`${chatId}:${messageId}`, day);
+    if (dayDemos.size > 50) dayDemos.delete(dayDemos.keys().next().value);
+  }
+
+  bot.command('checkindemo', async (ctx) => {
+    const { status } = await resolveAccess(ctx.from);
+    if (status !== 'approved') return;
+    const day = newDemoDay();
+    const msg = await ctx.reply(dayCard.dayCardText(day), await demoDayMarkup(day));
+    rememberDemo(ctx.chat.id, msg.message_id, day);
+  });
+
+  bot.action(/^cday:(\w+)(?::(\w+))?$/, async (ctx) => {
+    const { status, user } = await resolveAccess(ctx.from);
+    if (status !== 'approved') return ctx.answerCbQuery();
+    const chatId = ctx.chat.id;
+    const messageId = ctx.callbackQuery.message.message_id;
+    const day = dayDemos.get(`${chatId}:${messageId}`);
+    if (!day) {
+      await ctx.answerCbQuery('Демо устарело — отправьте /checkindemo заново.', { show_alert: true });
+      return clearInlineButtons(ctx);
+    }
+    const [, action, arg] = ctx.match;
+    const member = await FamilyMemberModel.findByUserId(user.id);
+    const by = member?.displayName || 'вы';
+    const cur = dayCard.currentItem(day);
+    const mark = (fields) => {
+      Object.assign(cur, fields, { by });
+      day.mode = 'main';
+    };
+
+    if (action === 'next') {
+      const next = day.items.find((i) => i.status === 'future');
+      if (next && !cur) next.status = 'wait';
+      day.mode = 'main';
+      await ctx.answerCbQuery();
+      // Как будет в настоящем чекине: старая карточка удаляется, новая
+      // приходит внизу чата — с уведомлением (правка сообщения его не даёт).
+      await ctx.deleteMessage().catch(() => clearInlineButtons(ctx));
+      dayDemos.delete(`${chatId}:${messageId}`);
+      const msg = await ctx.reply(dayCard.dayCardText(day), await demoDayMarkup(day));
+      rememberDemo(chatId, msg.message_id, day);
+      return;
+    }
+
+    if (['y', 'n', 'oth', 'r', 'o'].includes(action) && !cur) {
+      return ctx.answerCbQuery('Сейчас нечего отмечать.');
+    }
+    if (action === 'y') mark({ status: 'done' });
+    else if (action === 'n') day.mode = 'reason';
+    else if (action === 'oth') day.mode = 'other';
+    else if (action === 'back') day.mode = 'main';
+    else if (action === 'edit') day.mode = 'pick';
+    else if (action === 'r') {
+      const reason = dayCard.DAY_REASONS.find(([key]) => key === arg);
+      if (!reason) return ctx.answerCbQuery();
+      mark({ status: 'no', reason: reason[1].toLowerCase() });
+    } else if (action === 'o') {
+      const trainer = await TrainerModel.findById(Number(arg));
+      if (!trainer) return ctx.answerCbQuery('Специалист не найден');
+      mark({ status: 'other', other: trainer.name });
+    } else if (action === 'p') {
+      const item = day.items[Number(arg)];
+      if (!item || cur) return ctx.answerCbQuery();
+      Object.assign(item, { status: 'wait', by: null, reason: null, other: null });
+      day.mode = 'main';
+    } else {
+      return ctx.answerCbQuery();
+    }
+
+    await ctx.answerCbQuery();
+    try {
+      await ctx.editMessageText(dayCard.dayCardText(day), await demoDayMarkup(day));
+    } catch (err) {
+      if (!/message is not modified/i.test(err.message)) throw err;
     }
   });
 
