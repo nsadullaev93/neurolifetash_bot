@@ -34,14 +34,14 @@ test('карточка дня: счётчик, строки занятий и в
   assert.match(text, /⚪ 17:20 Ли — ещё не закончилось/);
 });
 
-test('карточка дня: когда всё отмечено — «День отмечен» и только «Изменить»', () => {
+test('карточка дня: когда всё отмечено — «День отмечен», «Изменить» и «Заметка»', () => {
   const d = day();
   d.items[1] = { ...d.items[1], status: 'no', reason: 'болезнь', by: 'Мама' };
   d.items[2] = { ...d.items[2], status: 'other', other: 'Ван', by: 'Мама' };
   assert.match(dayCardText(d), /День отмечен/);
   assert.match(dayCardText(d), /не было \(болезнь\)/);
   assert.match(dayCardText(d), /провёл\(а\) Ван/);
-  assert.deepStrictEqual(allButtons(dayCardKeyboard(d, 'cday')).map((b) => b.text), ['Изменить']);
+  assert.deepStrictEqual(allButtons(dayCardKeyboard(d, 'cday')).map((b) => b.text), ['Изменить', '📝 Заметка']);
 });
 
 test('карточка дня: «Было» зелёная, «Не было» красная, другой специалист без запланированного', () => {
@@ -51,6 +51,19 @@ test('карточка дня: «Было» зелёная, «Не было» к
   const other = allButtons(dayCardKeyboard(day('other'), 'cday', { trainers })).map((b) => b.text);
   assert.ok(!other.includes('Усмон'));
   assert.ok(other.includes('Ван') && other.includes('← Назад'));
+});
+
+test('карточка дня: заметка — кнопка, выбор занятия без будущих, превью последней', () => {
+  const main = allButtons(dayCardKeyboard(day(), 'cday')).map((b) => b.text);
+  assert.ok(main.includes('📝 Заметка'));
+  const pick = allButtons(dayCardKeyboard(day('notepick'), 'cday')).map((b) => b.text);
+  assert.deepStrictEqual(pick, ['📝 15:15 Ван', '📝 16:40 Усмон', '← Назад']);
+
+  const d = day();
+  d.items[0].notes = ['Первая', 'Очень длинная заметка '.repeat(10)];
+  const text = dayCardText(d);
+  assert.match(text, /📝 <i>Очень длинная заметка .*…<\/i> <i>\(ещё 1\)<\/i>/);
+  assert.ok(!text.includes('Первая'));
 });
 
 test('карточка дня: лимиты Telegram и экранирование имён', () => {

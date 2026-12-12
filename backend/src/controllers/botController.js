@@ -1186,8 +1186,24 @@ function setupBot(bot) {
   }
 
   function rememberDemo(chatId, messageId, day) {
+    // Где карточка сейчас — нужно, чтобы дописать в неё заметку, даже если
+    // пока писали текст, она уже «переехала» вниз чата.
+    day.chatId = chatId;
+    day.messageId = messageId;
     dayDemos.set(`${chatId}:${messageId}`, day);
     if (dayDemos.size > 50) dayDemos.delete(dayDemos.keys().next().value);
+  }
+
+  // «📝 Заметка»: бот просит текст ответным сообщением (force_reply сразу
+  // открывает клавиатуру), следующий текст пользователя сохраняется как
+  // заметка к выбранному занятию. Ожидание — в conversationState (15 минут).
+  async function askDemoNote(ctx, day, idx) {
+    const item = day.items[idx];
+    conversationState.set(ctx.from.id, { type: 'day_note', day, idx });
+    await ctx.reply(
+      `📝 Заметка к занятию ${item.time} ${item.name} — напишите её ответным сообщением.\nЧтобы отменить, отправьте /cancel`,
+      { reply_markup: { force_reply: true, input_field_placeholder: 'Написать заметку…' } },
+    );
   }
 
   bot.command('checkindemo', async (ctx) => {
@@ -1239,6 +1255,22 @@ function setupBot(bot) {
     else if (action === 'oth') day.mode = 'other';
     else if (action === 'back') day.mode = 'main';
     else if (action === 'edit') day.mode = 'pick';
+    else if (action === 'note' || action === 'np') {
+      const candidates = dayCard.noteCandidates(day);
+      let idx = action === 'np' ? Number(arg) : null;
+      if (idx === null && candidates.length === 1) idx = candidates[0].idx;
+      if (idx === null) {
+        day.mode = 'notepick';
+      } else {
+        if (!candidates.some((c) => c.idx === idx)) return ctx.answerCbQuery();
+        day.mode = 'main';
+        await ctx.answerCbQuery();
+        if (action === 'np') {
+          await ctx.editMessageText(dayCard.dayCardText(day), await demoDayMarkup(day)).catch(() => {});
+        }
+        return askDemoNote(ctx, day, idx);
+      }
+    }
     else if (action === 'r') {
       const reason = dayCard.DAY_REASONS.find(([key]) => key === arg);
       if (!reason) return ctx.answerCbQuery();
@@ -1262,6 +1294,31 @@ function setupBot(bot) {
     } catch (err) {
       if (!/message is not modified/i.test(err.message)) throw err;
     }
+  });
+
+  // Текст заметки из карточки дня. Команды (кроме /cancel) пропускаем
+  // дальше — они не заметка.
+  bot.on('text', async (ctx, next) => {
+    const state = conversationState.get(ctx.from.id);
+    if (!state || state.type !== 'day_note') return next();
+    const text = ctx.message.text.trim();
+    if (text === '/cancel') {
+      conversationState.clear(ctx.from.id);
+      return ctx.reply('Заметка отменена.');
+    }
+    if (text.startsWith('/')) return next();
+    if (text.length > 1000) return ctx.reply('Слишком длинная заметка — до 1000 символов. Сократите и пришлите ещё раз.');
+
+    conversationState.clear(ctx.from.id);
+    const { day, idx } = state;
+    const item = day.items[idx];
+    item.notes = [...(item.notes || []), text];
+    try {
+      await bot.telegram.editMessageText(day.chatId, day.messageId, undefined, dayCard.dayCardText(day), await demoDayMarkup(day));
+    } catch (err) {
+      if (!/message is not modified/i.test(err.message)) console.error('Не удалось обновить демо-карточку:', err.message);
+    }
+    await ctx.reply(`📝 Заметка к занятию ${item.time} ${item.name} сохранена (демо — в дневник не попадает).`);
   });
 
   bot.action('checkin_bulk_absent_cancel', async (ctx) => {

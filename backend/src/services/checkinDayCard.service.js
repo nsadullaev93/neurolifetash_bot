@@ -34,7 +34,21 @@ function currentItem(day) {
   return day.items.find((i) => i.status === 'wait') || null;
 }
 
-function itemLine(item) {
+// Заметки к занятию (как «📝 Заметка» в Mini App — SessionNote, попадают в
+// «Дневник»). В карточке — последняя, обрезанная, и число остальных: текст
+// карточки должен уместиться в 4096 символов Telegram.
+const NOTE_PREVIEW = 70;
+
+function noteLine(item) {
+  const notes = item.notes || [];
+  if (notes.length === 0) return null;
+  const last = notes[notes.length - 1];
+  const text = last.length > NOTE_PREVIEW ? `${last.slice(0, NOTE_PREVIEW - 1)}…` : last;
+  const more = notes.length > 1 ? ` <i>(ещё ${notes.length - 1})</i>` : '';
+  return `      📝 <i>${escapeHtml(text)}</i>${more}`;
+}
+
+function statusLine(item) {
   const head = `${ICON[item.status]} <b>${escapeHtml(item.time)} ${escapeHtml(item.name)}</b>`;
   const by = item.by ? ` · <i>${escapeHtml(item.by)}</i>` : '';
   switch (item.status) {
@@ -49,6 +63,17 @@ function itemLine(item) {
     default:
       return `${ICON.future} ${escapeHtml(item.time)} ${escapeHtml(item.name)} — ещё не закончилось`;
   }
+}
+
+function itemLine(item) {
+  const note = noteLine(item);
+  return note ? `${statusLine(item)}\n${note}` : statusLine(item);
+}
+
+// К каким занятиям можно написать заметку: ко всем, что уже закончились
+// (отмеченным и ждущим ответа), но не к будущим.
+function noteCandidates(day) {
+  return day.items.map((item, idx) => ({ item, idx })).filter(({ item }) => item.status !== 'future');
 }
 
 function dayCardText(day) {
@@ -90,17 +115,21 @@ function dayCardKeyboard(day, prefix, { trainers = [], extraRows = [] } = {}) {
       .filter(({ item }) => isMarked(item))
       .map(({ item, idx }) => [btn(`${ICON[item.status]} ${item.time} ${item.name}`, `${prefix}:p:${idx}`)]);
     rows.push([btn('← Назад', `${prefix}:back`)]);
+  } else if (day.mode === 'notepick') {
+    rows = noteCandidates(day).map(({ item, idx }) => [btn(`📝 ${item.time} ${item.name}`, `${prefix}:np:${idx}`)]);
+    rows.push([btn('← Назад', `${prefix}:back`)]);
   } else if (cur) {
     rows = [
       [btn('✅ Было', `${prefix}:y`, 'success'), btn('❌ Не было', `${prefix}:n`, 'danger')],
       [btn('🔄 Провёл другой специалист', `${prefix}:oth`)],
+      [btn('📝 Заметка', `${prefix}:note`)],
     ];
   } else if (day.items.some(isMarked)) {
-    rows = [[btn('Изменить', `${prefix}:edit`)]];
+    rows = [[btn('Изменить', `${prefix}:edit`), btn('📝 Заметка', `${prefix}:note`)]];
   } else {
     rows = [];
   }
   return { inline_keyboard: [...rows, ...extraRows] };
 }
 
-module.exports = { dayCardText, dayCardKeyboard, currentItem, isMarked, DAY_REASONS, escapeHtml };
+module.exports = { dayCardText, dayCardKeyboard, currentItem, isMarked, noteCandidates, DAY_REASONS, escapeHtml };
