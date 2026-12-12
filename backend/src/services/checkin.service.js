@@ -172,8 +172,59 @@ async function updateAllCopies(bot, sessionId, text, keyboard) {
       if (c.isWidget) await editWidgetData(bot, Number(c.chatId), c.messageId, chatData);
       else await bot.telegram.editMessageText(Number(c.chatId), c.messageId, undefined, text, keyboard);
     } catch (err) {
+      // Текст уже такой же (например, отметку поставили кнопкой бота, а
+      // потом ещё раз то же самое в Mini App) — не ошибка.
+      if (/message is not modified/i.test(err.message)) continue;
       console.error(`Не удалось обновить чекин-сообщение (session ${sessionId}, chat ${c.chatId}):`, err.message);
     }
+  }
+}
+
+// Синхронизация чекин-сообщений в чатах с занятием, изменённым НЕ кнопками
+// бота — в Mini App или Admin Panel (12.12.2026: занятие Усмона отметили в
+// Mini App «Было», а в чате так и висел вопрос «Занятие состоялось?» с
+// кнопками). Отмеченное — итог с «Изменить», снова «Запланировано» —
+// исходный вопрос. Вызывается без await: ответ приложению не ждёт Telegram,
+// ошибки только логируются.
+async function syncCheckinMessages(bot, sessionId) {
+  try {
+    if (!(await SessionCheckinModel.existsForSession(sessionId))) return;
+    const session = await SessionModel.findById(sessionId);
+    if (!session) return;
+    if (session.status === 'PLANNED') {
+      await updateAllCopies(bot, session.id, questionText(session), questionKeyboard(session.id, false, rev(session)));
+      return;
+    }
+    const actor = session.markedByUserId ? await FamilyMemberModel.findByUserId(session.markedByUserId) : null;
+    await updateAllCopies(bot, session.id, resultText(session, actor?.displayName), changeKeyboard(session.id));
+  } catch (err) {
+    console.error(`Не удалось синхронизировать чекин с занятием ${sessionId}:`, err.message);
+  }
+}
+
+// Перед удалением занятия — убрать кнопки из его чекин-сообщений, иначе
+// нажатие вело бы к «Занятие не найдено». Записи SessionCheckin удалятся
+// каскадом вместе с занятием, поэтому вызывать строго ДО удаления.
+async function markCheckinMessagesDeleted(bot, sessionId) {
+  try {
+    const checkins = await SessionCheckinModel.listForSession(sessionId);
+    if (checkins.length === 0) return;
+    const session = await SessionModel.findById(sessionId);
+    const text = session
+      ? `🗑 ${session.startTime}–${session.endTime} · ${session.plannedTrainer.name} — занятие удалено`
+      : '🗑 Занятие удалено';
+    for (const c of checkins) {
+      if (c.isWidget) continue;
+      try {
+        await bot.telegram.editMessageText(Number(c.chatId), c.messageId, undefined, text);
+      } catch (err) {
+        if (!/message is not modified/i.test(err.message)) {
+          console.error(`Не удалось пометить чекин удалённым (session ${sessionId}, chat ${c.chatId}):`, err.message);
+        }
+      }
+    }
+  } catch (err) {
+    console.error(`Не удалось пометить чекины занятия ${sessionId} удалёнными:`, err.message);
   }
 }
 
@@ -263,6 +314,8 @@ module.exports = {
   reasonKeyboard,
   otherTrainerKeyboard,
   updateAllCopies,
+  syncCheckinMessages,
+  markCheckinMessagesDeleted,
   sendDueCheckins,
   WIDGET_HTML,
   WIDGET_REASON_KEYS,

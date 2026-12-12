@@ -12,6 +12,8 @@ const UserModel = require('../models/User');
 const SessionModel = require('../models/Session');
 const SettlementModel = require('../models/Settlement');
 const { listCarryHistoryEntries } = require('../services/carryHistory.service');
+const checkin = require('../services/checkin.service');
+const bot = require('../core/bot');
 const {
   generateMonth,
   regenerateFromDate,
@@ -424,6 +426,7 @@ async function updateSession(req, res, next) {
     const updated = await SessionModel.update(req.params.id, data);
     await logAudit('Session', req.params.id, 'update', existing, updated);
     res.json(serializeSession(updated));
+    checkin.syncCheckinMessages(bot, updated.id);
   } catch (err) {
     next(err);
   }
@@ -431,6 +434,7 @@ async function updateSession(req, res, next) {
 
 async function deleteSession(req, res, next) {
   try {
+    await checkin.markCheckinMessagesDeleted(bot, Number(req.params.id));
     await SessionModel.remove(req.params.id);
     res.status(204).end();
   } catch (err) {
@@ -447,6 +451,7 @@ async function bulkUpdateSessions(req, res, next) {
     await prisma.session.updateMany({ where: { id: { in: ids.map(Number) } }, data: { status } });
     await logAudit('Session', 0, 'bulk-update', null, { ids, status });
     res.json({ updated: ids.length });
+    for (const id of ids) checkin.syncCheckinMessages(bot, Number(id));
   } catch (err) {
     next(err);
   }

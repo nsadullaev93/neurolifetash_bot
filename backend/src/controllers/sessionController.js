@@ -3,6 +3,8 @@ const TrainerModel = require('../models/Trainer');
 const config = require('../config/default');
 const { logAudit } = require('../utils/audit');
 const { parseJournalDate, JOURNAL_DATE_ERROR } = require('../utils/validation');
+const bot = require('../core/bot');
+const checkin = require('../services/checkin.service');
 const { todayDateOnly, dateOnly, nowYearMonth, formatDateRu } = require('../utils/date');
 const { calculateMonthlyReconciliation } = require('../services/reconciliation.service');
 
@@ -158,6 +160,7 @@ async function updateSession(req, res, next) {
     await logAudit('Session', id, 'update', existing, updated, req.user.id);
 
     res.json(serializeSession(updated));
+    checkin.syncCheckinMessages(bot, updated.id);
   } catch (err) {
     next(err);
   }
