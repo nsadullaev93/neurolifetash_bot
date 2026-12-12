@@ -59,7 +59,7 @@ function statusLine(item) {
     case 'other':
       return `${head} — провёл(а) ${escapeHtml(item.other)}${by}`;
     case 'wait':
-      return `${head} — <u>состоялось?</u>`;
+      return `${head} — ждёт ответа`;
     default:
       return `${ICON.future} ${escapeHtml(item.time)} ${escapeHtml(item.name)} — ещё не закончилось`;
   }
@@ -76,14 +76,26 @@ function noteCandidates(day) {
   return day.items.map((item, idx) => ({ item, idx })).filter(({ item }) => item.status !== 'future');
 }
 
+// Первая строка — то, что видно в уведомлении на телефоне. Пока есть
+// занятие, ждущее ответа, она — вопрос о нём (как в прежних чекинах:
+// «⏳ 17:20 Ли — занятие состоялось?»), а дата и счётчик — ниже.
 function dayCardText(day) {
   const marked = day.items.filter(isMarked).length;
   const total = day.items.length;
-  const allDone = marked === total;
-  const title = allDone
-    ? `✅ <b>День отмечен · ${escapeHtml(day.dateLabel)}</b>`
-    : `📅 <b>${escapeHtml(day.dateLabel)}</b>`;
-  const lines = [title, `Отмечено ${marked} из ${total}`, '', ...day.items.map(itemLine)];
+  const cur = currentItem(day);
+  const date = escapeHtml(day.dateLabel);
+  let head;
+  if (cur) {
+    head = [
+      `⏳ <b>${escapeHtml(cur.time)} ${escapeHtml(cur.name)} — занятие состоялось?</b>`,
+      `📅 ${date} · отмечено ${marked} из ${total}`,
+    ];
+  } else if (marked === total) {
+    head = [`✅ <b>День отмечен · ${date}</b>`, `Отмечено ${marked} из ${total}`];
+  } else {
+    head = [`📅 <b>${date}</b>`, `Отмечено ${marked} из ${total}`];
+  }
+  const lines = [...head, '', ...day.items.map(itemLine)];
   if (day.note) lines.push('', `<i>${escapeHtml(day.note)}</i>`);
   return lines.join('\n');
 }

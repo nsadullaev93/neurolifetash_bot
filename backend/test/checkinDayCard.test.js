@@ -26,12 +26,19 @@ function allButtons(kb) {
   return kb.inline_keyboard.flat();
 }
 
-test('карточка дня: счётчик, строки занятий и вопрос по текущему', () => {
+test('карточка дня: первая строка — вопрос по текущему занятию (её видно в уведомлении)', () => {
   const text = dayCardText(day());
-  assert.match(text, /Отмечено 1 из 3/);
+  assert.strictEqual(text.split('\n')[0], '⏳ <b>16:40 Усмон — занятие состоялось?</b>');
+  assert.match(text.split('\n')[1], /^📅 12 декабря 2026, пт · отмечено 1 из 3$/);
   assert.match(text, /✅ <b>15:15 Ван<\/b> — было · <i>Shahnoza<\/i>/);
-  assert.match(text, /⏳ <b>16:40 Усмон<\/b> — <u>состоялось\?<\/u>/);
+  assert.match(text, /⏳ <b>16:40 Усмон<\/b> — ждёт ответа/);
   assert.match(text, /⚪ 17:20 Ли — ещё не закончилось/);
+});
+
+test('карточка дня: без ждущего ответа занятия первая строка — дата', () => {
+  const d = day();
+  d.items[1] = { ...d.items[1], status: 'done', by: 'Мама' };
+  assert.strictEqual(dayCardText(d).split('\n')[0], '📅 <b>12 декабря 2026, пт</b>');
 });
 
 test('карточка дня: когда всё отмечено — «День отмечен», «Изменить» и «Заметка»', () => {
