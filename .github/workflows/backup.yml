@@ -1,0 +1,137 @@
+# Ночная копия базы — так же, как во втором боте (Neurolife_uzb_bot/deploy/backup.yml).
+# Каждую ночь: pg_dump → gzip → шифрование паролем (AES-256) → проверка
+# восстановлением во временную базу → файл .sql.gz.enc владельцу в Telegram
+# (тихо, без уведомления). Если что-то не получилось — бот пишет владельцу.
+# Добавлено 12.12.2026 после того, как рабочая база была стёрта и её спасло
+# только восстановление Neon по времени (хранит всего 6 часов).
+#
+# Секреты репозитория (Settings → Secrets and variables → Actions):
+#   DATABASE_URL     — строка подключения Neon, та же, что на Render
+#   BOT_TOKEN        — токен бота, тот же, что на Render
+#   BACKUP_PASSWORD  — пароль шифрования копий (длинный; сохраните отдельно —
+#                      без него копию не открыть)
+# Получатель — владелец (роль OWNER) из самой базы, отдельный секрет не нужен.
+#
+# Репозиторий публичный, логи Actions видны всем: шаги ничего не печатают из
+# базы, адрес базы и chat id замаскированы.
+#
+# Восстановить (нужны openssl и psql 18 — Linux/macOS или WSL на Windows):
+#   1. Скачать файл из чата с ботом.
+#   2. Neon → Branches → Create branch (пустая ветка) → скопировать строку
+#      подключения БЕЗ «-pooler».
+#   3. openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in neurolifetash-ДАТА.sql.gz.enc \
+#        | gunzip | psql -v ON_ERROR_STOP=1 "<строка подключения новой ветки>"
+#      (openssl спросит пароль BACKUP_PASSWORD)
+#   4. Проверить данные, затем на Render поменять DATABASE_URL на новую ветку
+#      и обновить секрет DATABASE_URL здесь.
+#
+# GitHub отключает расписание, если в репозитории 60 дней не было коммитов —
+# тогда во вкладке Actions будет предупреждение, воркфлоу включается вручную.
+name: Ночная копия базы
+
+on:
+  schedule:
+    - cron: "0 22 * * *"  # 03:00 по Ташкенту
+  workflow_dispatch:       # кнопка «Run workflow» — сделать копию сейчас
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      check:  # временная пустая база — в неё копия восстанавливается для проверки
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: check
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      BACKUP_PASSWORD: ${{ secrets.BACKUP_PASSWORD }}
+      CHECK_URL: postgresql://postgres:check@localhost:5432/postgres
+    steps:
+      - name: Проверка секретов
+        run: |
+          for v in DATABASE_URL BOT_TOKEN BACKUP_PASSWORD; do
+            [ -n "${!v}" ] || { echo "Не задан секрет $v"; exit 1; }
+          done
+
+      - name: Клиент PostgreSQL 18
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-18
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+
+      # pg_dump — через прямое подключение, не через пул Neon (-pooler):
+      # пул не подходит для дампа и держит соединения открытыми.
+      - name: Подключение и получатель
+        run: |
+          set -euo pipefail
+          DIRECT_URL="${DATABASE_URL/-pooler/}"
+          echo "::add-mask::$DIRECT_URL"
+          echo "DIRECT_URL=$DIRECT_URL" >> "$GITHUB_ENV"
+          OWNER_CHAT=$(psql -At "$DIRECT_URL" -c "select u.\"telegramId\" from \"FamilyMember\" f join \"User\" u on u.id = f.\"userId\" where f.role = 'OWNER' order by f.id limit 1")
+          [ -n "$OWNER_CHAT" ] || { echo "В базе нет владельца (OWNER)"; exit 1; }
+          echo "::add-mask::$OWNER_CHAT"
+          echo "OWNER_CHAT=$OWNER_CHAT" >> "$GITHUB_ENV"
+
+      - name: Копия и шифрование
+        run: |
+          set -euo pipefail
+          FILE="neurolifetash-$(TZ=Asia/Tashkent date +%Y-%m-%d_%H%M).sql.gz.enc"
+          pg_dump "$DIRECT_URL" --no-owner --no-privileges \
+            | gzip -9 \
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:BACKUP_PASSWORD -out "$FILE"
+          echo "FILE=$FILE" >> "$GITHUB_ENV"
+          echo "Размер копии: $(du -h "$FILE" | cut -f1)"
+
+      - name: Проверка восстановлением
+        run: |
+          set -euo pipefail
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:BACKUP_PASSWORD -in "$FILE" \
+            | gunzip | psql -q -v ON_ERROR_STOP=1 "$CHECK_URL" > /dev/null
+          q() { psql -At "$1" -c "$2"; }
+          for t in User FamilyMember Trainer Session MonthlyPayment SessionNote AuditLog; do
+            a=$(q "$DIRECT_URL" "select count(*) from \"$t\""); b=$(q "$CHECK_URL" "select count(*) from \"$t\"")
+            # за время копирования могли добавиться записи — копия не может быть больше базы
+            [ "$b" -le "$a" ] || { echo "Копия не сходится с базой ($t)"; exit 1; }
+          done
+          SESSIONS=$(q "$CHECK_URL" 'select count(*) from "Session"')
+          PAYMENTS=$(q "$CHECK_URL" 'select count(*) from "MonthlyPayment"')
+          # Пустая база — не повод для «успешной» копии: значит, с базой что-то
+          # случилось (как 12.12.2026). Старые копии в чате остаются.
+          [ "$SESSIONS" -gt 0 ] || { echo "В базе нет ни одного занятия — копия не отправлена"; exit 1; }
+          echo "SESSIONS=$SESSIONS" >> "$GITHUB_ENV"
+          echo "PAYMENTS=$PAYMENTS" >> "$GITHUB_ENV"
+          echo "VERSION=$(q "$CHECK_URL" 'select migration_name from _prisma_migrations order by finished_at desc nulls last limit 1')" >> "$GITHUB_ENV"
+          echo "Восстановление прошло, таблицы сходятся"
+
+      - name: Владельцу в Telegram
+        run: |
+          set -euo pipefail
+          CAPTION="🗄 Копия базы $(TZ=Asia/Tashkent date '+%d.%m.%Y %H:%M')
+          Занятий: $SESSIONS · оплат: $PAYMENTS
+          Миграция: $VERSION
+          Проверка восстановлением — ✅"
+          curl -sS --fail-with-body -o resp.json "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument" \
+            --form-string chat_id="$OWNER_CHAT" -F document=@"$FILE" \
+            --form-string caption="$CAPTION" --form-string disable_notification=true
+          grep -q '"ok":true' resp.json
+          rm -f resp.json
+          echo "Отправлено"
+
+      - name: Сообщить о сбое
+        if: failure()
+        run: |
+          [ -n "${OWNER_CHAT:-}" ] || { echo "Получатель не известен — сообщение не отправлено (GitHub пришлёт письмо о сбое)"; exit 0; }
+          curl -sS -o /dev/null "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            --form-string chat_id="$OWNER_CHAT" \
+            --form-string text="⚠️ Ночная копия базы не сделана. Подробности: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
