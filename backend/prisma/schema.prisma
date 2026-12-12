@@ -298,6 +298,28 @@ model SessionCheckin {
   @@unique([sessionId, userId])
 }
 
+// Чекин «карточкой дня» (12.12.2026): одно сообщение на день у каждого
+// члена семьи вместо сообщения на каждое занятие. mode/targetSessionId —
+// что сейчас открыто именно в этой копии (выбор причины, специалиста,
+// какую отметку изменить), lastAnnouncedEnd — конец последнего занятия, о
+// котором уже приходило уведомление: когда закончится следующее, карточка
+// переотправляется вниз чата.
+model DayCheckin {
+  id               Int      @id @default(autoincrement())
+  date             DateTime @db.Date
+  userId           Int
+  chatId           BigInt
+  messageId        Int
+  mode             String   @default("main")
+  targetSessionId  Int?
+  lastAnnouncedEnd String
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@unique([date, userId])
+  @@index([chatId, messageId])
+}
+
 model SessionNote {
   id           Int      @id @default(autoincrement())
   sessionId    Int

@@ -21,6 +21,9 @@ const { prevMonthOf, dateOnly, daysInMonth } = require('../utils/date');
 const { getPeriodStats } = require('../services/stats.service');
 const checkin = require('../services/checkin.service');
 const dayCard = require('../services/checkinDayCard.service');
+const DayCheckinModel = require('../models/DayCheckin');
+const SessionNoteModel = require('../models/SessionNote');
+const { combineDateAndTime } = require('../utils/date');
 const { logAudit } = require('../utils/audit');
 
 // Владелец семьи (ТЗ v2, §2.14) — источник истины теперь FamilyMember.role,
@@ -1164,7 +1167,7 @@ function setupBot(bot) {
 
   function newDemoDay() {
     return {
-      dateLabel: `Демо · ${formatDateRu(todayDateOnly())}`,
+      dateLabel: `Демо · ${dayCard.dayLabel(todayDateOnly())}`,
       note: 'Это демо — нажатия ничего не меняют в журнале.',
       mode: 'main',
       items: [
@@ -1214,7 +1217,10 @@ function setupBot(bot) {
     rememberDemo(ctx.chat.id, msg.message_id, day);
   });
 
-  bot.action(/^cday:(\w+)(?::(\w+))?$/, async (ctx) => {
+  // Демо: ссылка на занятие в кнопках — порядковый номер; отметки пишутся
+  // только в состояние в памяти, поэтому ссылку и токен ревизии из кнопок
+  // «Было»/«Не было» демо не использует — действует на текущее занятие.
+  bot.action(/^cday:(\w+)(?::(\w+))?(?::\w+)*$/, async (ctx) => {
     const { status, user } = await resolveAccess(ctx.from);
     if (status !== 'approved') return ctx.answerCbQuery();
     const chatId = ctx.chat.id;
@@ -1296,8 +1302,139 @@ function setupBot(bot) {
     }
   });
 
-  // Текст заметки из карточки дня. Команды (кроме /cancel) пропускаем
-  // дальше — они не заметка.
+  // ---------- Карточка дня — настоящие чекины (checkin.service.js) ----------
+  //
+  // Кнопки: dc:y:<id>:<rev> было, dc:n:<id> открыть причины,
+  // dc:r:<причина>:<id>:<rev> не было, dc:oth:<id> открыть специалистов,
+  // dc:o:<специалист>:<id>:<rev> провёл другой, dc:edit / dc:p:<id> изменить
+  // отметку, dc:note / dc:np:<id> заметка, dc:back, dc:bulk «Сегодня не идём».
+  // Копия карточки находится по чату и номеру сообщения; если её уже
+  // переотправили ниже, старая отвечает, что устарела.
+
+  async function renderOwnDayCopy(ctx, copy) {
+    const dayCtx = await checkin.loadDayContext(copy.date);
+    const { text, extra } = checkin.renderDayCopy(dayCtx, copy);
+    try {
+      await ctx.editMessageText(text, extra);
+    } catch (err) {
+      if (!/message is not modified/i.test(err.message)) console.error('Не удалось обновить карточку дня:', err.message);
+    }
+  }
+
+  async function askDayNote(ctx, session) {
+    conversationState.set(ctx.from.id, { type: 'day_note', sessionId: session.id });
+    await ctx.reply(
+      `📝 Заметка к занятию ${session.startTime} ${session.plannedTrainer.name} — напишите её ответным сообщением.\nЧтобы отменить, отправьте /cancel`,
+      { reply_markup: { force_reply: true, input_field_placeholder: 'Написать заметку…' } },
+    );
+  }
+
+  bot.action(new RegExp(`^${checkin.DAY_PREFIX}:(\\w+)(?::(\\w+))?(?::(\\w+))?(?::(\\w+))?$`), async (ctx) => {
+    const { status, user } = await resolveAccess(ctx.from);
+    if (status !== 'approved') return ctx.answerCbQuery();
+
+    const copy = await DayCheckinModel.findByMessage(ctx.chat.id, ctx.callbackQuery.message.message_id);
+    if (!copy) {
+      await ctx.answerCbQuery('Эта карточка устарела — актуальная ниже в чате.', { show_alert: true });
+      return clearInlineButtons(ctx);
+    }
+    const [, action, a1, a2, a3] = ctx.match;
+    const dayKey = copy.date.getTime();
+    const sessionOfDay = async (id) => {
+      const s = await SessionModel.findById(Number(id));
+      return s && new Date(s.date).getTime() === dayKey ? s : null;
+    };
+
+    // Отметка занятия: y — было, r — не было с причиной, o — провёл другой.
+    if (action === 'y' || action === 'r' || action === 'o') {
+      const [sessionRef, revToken] = action === 'y' ? [a1, a2] : [a2, a3];
+      const existing = await sessionOfDay(sessionRef);
+      if (!existing) {
+        await ctx.answerCbQuery('Занятие не найдено', { show_alert: true });
+        return renderOwnDayCopy(ctx, { ...copy, mode: 'main', targetSessionId: null });
+      }
+      if (checkin.rev(existing) !== revToken) {
+        await ctx.answerCbQuery('Уже отмечено другим участником семьи', { show_alert: true });
+        await DayCheckinModel.update(copy.id, { mode: 'main', targetSessionId: null });
+        return renderOwnDayCopy(ctx, { ...copy, mode: 'main', targetSessionId: null });
+      }
+      let data;
+      let label;
+      if (action === 'y') {
+        data = { status: 'COMPLETED', actualTrainerId: null };
+        label = 'Отмечено: было';
+      } else if (action === 'r') {
+        const newStatus = checkin.REASON_STATUS[a1];
+        if (!newStatus) return ctx.answerCbQuery();
+        data = { status: newStatus, actualTrainerId: null };
+        label = 'Отмечено: не было';
+      } else {
+        const trainer = await TrainerModel.findById(Number(a1));
+        if (!trainer) return ctx.answerCbQuery('Специалист не найден', { show_alert: true });
+        data = { status: 'COMPLETED', actualTrainerId: trainer.id };
+        label = `Отмечено: провёл(а) ${trainer.name}`;
+      }
+      const updated = await SessionModel.update(existing.id, { ...data, markedByUserId: user.id, markedAt: new Date() });
+      await logAudit('Session', existing.id, 'update', existing, updated, user.id);
+      await ctx.answerCbQuery(label);
+      // Все копии карточки дня у семьи и, если остались, отдельные чекины
+      // старого вида по этому занятию.
+      return checkin.syncCheckinMessages(bot, existing.id, { resetDayModes: true });
+    }
+
+    if (action === 'bulk') {
+      if ((await sendBulkAbsentPrompt(ctx.chat.id)) === 0) {
+        return ctx.answerCbQuery('Не начавшихся занятий сегодня уже не осталось', { show_alert: true });
+      }
+      return ctx.answerCbQuery();
+    }
+
+    if (action === 'note' || action === 'np') {
+      const dayCtx = await checkin.loadDayContext(copy.date);
+      const ended = dayCtx.sessions.filter((s) => s.status !== 'PLANNED' || !endsAfter(s, dayCtx.cutoff));
+      let target = null;
+      if (action === 'np') target = ended.find((s) => s.id === Number(a1)) || null;
+      else if (ended.length === 1) target = ended[0];
+      if (!target) {
+        if (action === 'np') return ctx.answerCbQuery('Занятие не найдено', { show_alert: true });
+        await ctx.answerCbQuery();
+        await DayCheckinModel.update(copy.id, { mode: 'notepick' });
+        return renderOwnDayCopy(ctx, { ...copy, mode: 'notepick' });
+      }
+      await ctx.answerCbQuery();
+      if (copy.mode !== 'main') {
+        await DayCheckinModel.update(copy.id, { mode: 'main' });
+        await renderOwnDayCopy(ctx, { ...copy, mode: 'main' });
+      }
+      return askDayNote(ctx, target);
+    }
+
+    // Остальное меняет только вид этой копии.
+    let patch;
+    if (action === 'n') patch = { mode: 'reason' };
+    else if (action === 'oth') patch = { mode: 'other' };
+    else if (action === 'edit') patch = { mode: 'pick', targetSessionId: null };
+    else if (action === 'back') patch = { mode: 'main', targetSessionId: null };
+    else if (action === 'p') {
+      const target = await sessionOfDay(a1);
+      if (!target || target.status === 'PLANNED') return ctx.answerCbQuery('Занятие не найдено', { show_alert: true });
+      patch = { mode: 'main', targetSessionId: target.id };
+    } else {
+      return ctx.answerCbQuery();
+    }
+    await ctx.answerCbQuery();
+    await DayCheckinModel.update(copy.id, patch);
+    return renderOwnDayCopy(ctx, { ...copy, ...patch });
+  });
+
+  // Ещё не закончилось (с тем же 5-минутным порогом, что у рассылки) —
+  // заметку можно написать только к закончившемуся или отмеченному.
+  function endsAfter(session, cutoff) {
+    return combineDateAndTime(session.date, session.endTime).isAfter(cutoff);
+  }
+
+  // Текст заметки из карточки дня (настоящей — sessionId, или демо — day).
+  // Команды (кроме /cancel) пропускаем дальше — они не заметка.
   bot.on('text', async (ctx, next) => {
     const state = conversationState.get(ctx.from.id);
     if (!state || state.type !== 'day_note') return next();
@@ -1310,6 +1447,18 @@ function setupBot(bot) {
     if (text.length > 1000) return ctx.reply('Слишком длинная заметка — до 1000 символов. Сократите и пришлите ещё раз.');
 
     conversationState.clear(ctx.from.id);
+
+    if (state.sessionId) {
+      const { status, user } = await resolveAccess(ctx.from);
+      if (status !== 'approved') return;
+      const session = await SessionModel.findById(state.sessionId);
+      if (!session) return ctx.reply('Занятие уже удалено — заметка не сохранена.');
+      const created = await SessionNoteModel.create(session.id, user.id, text);
+      await logAudit('SessionNote', created.id, 'create', null, created, user.id);
+      await ctx.reply(`📝 Заметка к занятию ${session.startTime} ${session.plannedTrainer.name} сохранена — она есть и в «Дневнике».`);
+      return checkin.syncCheckinMessages(bot, session.id);
+    }
+
     const { day, idx } = state;
     const item = day.items[idx];
     item.notes = [...(item.notes || []), text];
@@ -1355,6 +1504,7 @@ function setupBot(bot) {
 
     await ctx.editMessageText(`Отмечено: сегодня не идём (${upcoming.length})`);
     await ctx.answerCbQuery();
+    await checkin.refreshDayCards(bot, today, { resetModes: true });
   });
 
   bot.help((ctx) => {

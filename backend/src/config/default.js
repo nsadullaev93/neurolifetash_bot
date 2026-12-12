@@ -22,6 +22,10 @@ module.exports = {
   // вместо текста с кнопками. Выключено, пока карточку не проверили на
   // телефоне через /widgetdemo; включается CHECKIN_WIDGETS=true на Render.
   checkinWidgets: (process.env.CHECKIN_WIDGETS || 'false').toLowerCase() === 'true',
+  // Чекин одной «карточкой дня» вместо сообщения на каждое занятие
+  // (12.12.2026, checkin.service.js). Включён по умолчанию; вернуть старые
+  // отдельные чекины без нового деплоя — CHECKIN_DAY_CARD=false на Render.
+  checkinDayCard: (process.env.CHECKIN_DAY_CARD || 'true').toLowerCase() !== 'false',
 
   // Список разрешённых Telegram ID через запятую, например "111111111,222222222".
   // Свой ID можно узнать командой /myid у бота. Если переменная не задана —

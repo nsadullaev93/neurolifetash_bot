@@ -197,6 +197,7 @@ async function createMakeup(req, res, next) {
     await logAudit('Session', created.id, 'create', null, created, req.user.id);
 
     res.status(201).json(serializeSession(created));
+    checkin.syncCheckinMessages(bot, created.id);
   } catch (err) {
     next(err);
   }

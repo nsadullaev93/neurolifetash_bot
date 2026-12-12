@@ -5,6 +5,7 @@ const { buildDiaryPdf } = require('../services/pdfDiary.service');
 const { getChildName } = require('../utils/scope');
 const { LANGS } = require('../i18n/report');
 const bot = require('../core/bot');
+const checkin = require('../services/checkin.service');
 
 function serializeNote(note) {
   return {
@@ -42,6 +43,8 @@ async function createNote(req, res, next) {
 
     const created = await SessionNoteModel.create(session.id, req.user.id, text.trim());
     res.status(201).json(serializeNote(created));
+    // Заметка из Mini App видна и в карточке дня в чате.
+    checkin.syncCheckinMessages(bot, session.id);
   } catch (err) {
     next(err);
   }
@@ -58,6 +61,7 @@ async function updateNote(req, res, next) {
 
     const updated = await SessionNoteModel.update(note.id, text.trim());
     res.json(serializeNote(updated));
+    checkin.syncCheckinMessages(bot, note.sessionId);
   } catch (err) {
     next(err);
   }
@@ -71,6 +75,7 @@ async function removeNote(req, res, next) {
 
     await SessionNoteModel.remove(note.id);
     res.status(204).end();
+    checkin.syncCheckinMessages(bot, note.sessionId);
   } catch (err) {
     next(err);
   }

@@ -405,6 +405,7 @@ async function createSession(req, res, next) {
 
     await logAudit('Session', created.id, 'create', null, created);
     res.status(201).json(serializeSession(created));
+    checkin.syncCheckinMessages(bot, created.id);
   } catch (err) {
     next(err);
   }
@@ -434,9 +435,12 @@ async function updateSession(req, res, next) {
 
 async function deleteSession(req, res, next) {
   try {
+    const existing = await SessionModel.findById(req.params.id);
     await checkin.markCheckinMessagesDeleted(bot, Number(req.params.id));
     await SessionModel.remove(req.params.id);
     res.status(204).end();
+    // Удалённое занятие пропадает и из карточки дня.
+    if (existing) checkin.refreshDayCards(bot, existing.date);
   } catch (err) {
     next(err);
   }

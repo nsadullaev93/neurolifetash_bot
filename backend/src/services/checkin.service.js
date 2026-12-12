@@ -6,7 +6,10 @@ const SessionModel = require('../models/Session');
 const SessionCheckinModel = require('../models/SessionCheckin');
 const FamilyMemberModel = require('../models/FamilyMember');
 const TrainerModel = require('../models/Trainer');
-const { nowTz, dateOnly, combineDateAndTime, toDateOnly, todayDateOnly, formatDateShort } = require('../utils/date');
+const DayCheckinModel = require('../models/DayCheckin');
+const SessionNoteModel = require('../models/SessionNote');
+const dayCard = require('./checkinDayCard.service');
+const { nowTz, dateOnly, combineDateAndTime, toDateOnly, todayDateOnly, formatDateShort, currentHM } = require('../utils/date');
 
 // «Без причины» и другие быстрые причины из кнопок чат-чекина (ТЗ v2,
 // §7.1) — упрощённый набор по сравнению с полным списком статусов в
@@ -186,11 +189,14 @@ async function updateAllCopies(bot, sessionId, text, keyboard) {
 // кнопками). Отмеченное — итог с «Изменить», снова «Запланировано» —
 // исходный вопрос. Вызывается без await: ответ приложению не ждёт Telegram,
 // ошибки только логируются.
-async function syncCheckinMessages(bot, sessionId) {
+async function syncCheckinMessages(bot, sessionId, { resetDayModes = false } = {}) {
   try {
-    if (!(await SessionCheckinModel.existsForSession(sessionId))) return;
     const session = await SessionModel.findById(sessionId);
     if (!session) return;
+    // Карточка дня, где это занятие — одна строка из нескольких.
+    await refreshDayCards(bot, session.date, { resetModes: resetDayModes });
+    // Отдельные чекин-сообщения старого вида (до перехода на карточку дня).
+    if (!(await SessionCheckinModel.existsForSession(sessionId))) return;
     if (session.status === 'PLANNED') {
       await updateAllCopies(bot, session.id, questionText(session), questionKeyboard(session.id, false, rev(session)));
       return;
@@ -199,6 +205,203 @@ async function syncCheckinMessages(bot, sessionId) {
     await updateAllCopies(bot, session.id, resultText(session, actor?.displayName), changeKeyboard(session.id));
   } catch (err) {
     console.error(`Не удалось синхронизировать чекин с занятием ${sessionId}:`, err.message);
+  }
+}
+
+// ---------- Карточка дня (12.12.2026) ----------
+//
+// Одно сообщение на день у каждого члена семьи вместо сообщения на каждое
+// занятие (основная заметка §40). Бот правит его на месте после каждой
+// отметки — без уведомления; а когда заканчивается следующее занятие,
+// удаляет старую карточку и присылает её заново внизу чата — с
+// уведомлением, по одному на каждое закончившееся занятие, как раньше.
+// Выключается CHECKIN_DAY_CARD=false на Render — тогда чекины снова уходят
+// отдельными сообщениями.
+
+const DAY_PREFIX = 'dc';
+
+// Чекин приходит через 5 минут после конца занятия; тот же порог решает,
+// показывать ли занятие как «ждёт ответа» или «ещё не закончилось».
+function dueCutoff() {
+  return nowTz().subtract(5, 'minute');
+}
+
+function isDue(session, cutoff) {
+  return !combineDateAndTime(session.date, session.endTime).isAfter(cutoff);
+}
+
+function isTodayDate(date) {
+  return toDateOnly(date).getTime() === todayDateOnly().getTime();
+}
+
+// Занятия, которые «Сегодня не идём» вправе отметить: сегодня, ещё не
+// начавшиеся и не отмеченные (см. botController.stillUpcoming).
+function upcomingToday(sessions) {
+  const hm = currentHM();
+  return sessions.filter((s) => s.status === 'PLANNED' && s.startTime > hm && isTodayDate(s.date));
+}
+
+// Всё, что нужно для отрисовки карточек одного дня, — одним набором
+// запросов на все копии.
+async function loadDayContext(date) {
+  const [sessions, notes, members, trainers] = await Promise.all([
+    SessionModel.listForDate(date),
+    SessionNoteModel.listForPeriod(date, date),
+    FamilyMemberModel.listAll(),
+    TrainerModel.listAll({ onlyActive: true }),
+  ]);
+  const notesBySession = new Map();
+  for (const n of notes) {
+    if (!notesBySession.has(n.sessionId)) notesBySession.set(n.sessionId, []);
+    notesBySession.get(n.sessionId).push(n.text);
+  }
+  const names = new Map(members.map((m) => [m.userId, m.displayName]));
+  return {
+    date,
+    sessions,
+    notesBySession,
+    names,
+    trainers: trainers.map((t) => ({ id: t.id, name: t.name })),
+    cutoff: dueCutoff(),
+  };
+}
+
+function dayItem(session, ctx, copy) {
+  const item = {
+    id: session.id,
+    rev: rev(session),
+    time: session.startTime,
+    name: session.plannedTrainer.name,
+    notes: ctx.notesBySession.get(session.id) || [],
+    editing: copy?.targetSessionId === session.id && session.status !== 'PLANNED',
+    by: session.markedByUserId ? ctx.names.get(session.markedByUserId) || null : null,
+  };
+  if (session.status === 'PLANNED') {
+    item.status = isDue(session, ctx.cutoff) ? 'wait' : 'future';
+    item.by = null;
+  } else if (session.status === 'COMPLETED' || session.status === 'MAKEUP') {
+    const substitute = session.actualTrainer && session.actualTrainer.id !== session.plannedTrainer.id;
+    item.status = substitute ? 'other' : 'done';
+    if (substitute) item.other = session.actualTrainer.name;
+  } else {
+    item.status = 'no';
+    item.reason = REASON_LABELS[session.status] || 'другое';
+  }
+  return item;
+}
+
+function buildDay(ctx, copy) {
+  return {
+    dateLabel: dayCard.dayLabel(ctx.date),
+    mode: copy?.mode || 'main',
+    items: ctx.sessions.map((s) => dayItem(s, ctx, copy)),
+  };
+}
+
+// Текст и клавиатура одной копии (у каждого члена семьи может быть открыт
+// свой выбор — причина, специалист, какую отметку изменить).
+function renderDayCopy(ctx, copy) {
+  const day = buildDay(ctx, copy);
+  const bulk = upcomingToday(ctx.sessions).length > 0;
+  return {
+    text: dayCard.dayCardText(day),
+    extra: {
+      parse_mode: 'HTML',
+      reply_markup: dayCard.dayCardKeyboard(day, DAY_PREFIX, { trainers: ctx.trainers, bulk }),
+    },
+  };
+}
+
+function isHarmlessEditError(err) {
+  return /message is not modified|message to edit not found/i.test(err.message);
+}
+
+// Перерисовать все карточки дня — после отметки кнопкой, в Mini App или
+// Admin Panel, новой заметки, удаления занятия. Без уведомления.
+async function refreshDayCards(bot, date, { resetModes = false } = {}) {
+  try {
+    const dayDate = toDateOnly(date);
+    let copies = await DayCheckinModel.listForDate(dayDate);
+    if (copies.length === 0) return;
+    if (resetModes) {
+      await DayCheckinModel.resetModes(dayDate);
+      copies = copies.map((c) => ({ ...c, mode: 'main', targetSessionId: null }));
+    }
+    const ctx = await loadDayContext(dayDate);
+    for (const copy of copies) {
+      const { text, extra } = renderDayCopy(ctx, copy);
+      try {
+        await bot.telegram.editMessageText(Number(copy.chatId), copy.messageId, undefined, text, extra);
+      } catch (err) {
+        if (!isHarmlessEditError(err)) {
+          console.error(`Не удалось обновить карточку дня (chat ${copy.chatId}):`, err.message);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Не удалось обновить карточки дня:', err.message);
+  }
+}
+
+// Рассылка по расписанию (раз в минуту). Новое уведомление — только когда
+// закончилось занятие, о котором ещё не сообщали (конец позже
+// lastAnnouncedEnd этой копии). Занятия, по которым до перехода на карточку
+// дня уже ушёл отдельный чекин старого вида, повторно не объявляются.
+async function sendDueDayCards(bot) {
+  const cutoff = dueCutoff();
+  const today = dateOnly(cutoff.year(), cutoff.month() + 1, cutoff.date());
+  const yesterday = dateOnly(cutoff.year(), cutoff.month() + 1, cutoff.date() - 1);
+  const candidates = (await SessionModel.listPlannedInDateRange(yesterday, today)).filter((s) => isDue(s, cutoff));
+  if (candidates.length === 0) return;
+
+  const oldStyle = await Promise.all(candidates.map((s) => SessionCheckinModel.existsForSession(s.id)));
+  const fresh = candidates.filter((_, i) => !oldStyle[i]);
+  if (fresh.length === 0) return;
+
+  const members = await FamilyMemberModel.listAll();
+  const recipients = members.filter((m) => m.sessionPings);
+  if (recipients.length === 0) return;
+
+  const byDate = new Map();
+  for (const s of fresh) {
+    const key = toDateOnly(s.date).getTime();
+    if (!byDate.has(key)) byDate.set(key, []);
+    byDate.get(key).push(s);
+  }
+
+  for (const [key, sessions] of byDate) {
+    const date = new Date(key);
+    const latestEnd = sessions.map((s) => s.endTime).sort().pop();
+    let ctx = null;
+    for (const member of recipients) {
+      const chatId = Number(member.user.telegramId);
+      try {
+        const copy = await DayCheckinModel.find(date, member.userId);
+        if (copy && copy.lastAnnouncedEnd >= latestEnd) continue;
+        if (!ctx) ctx = await loadDayContext(date);
+        const { text, extra } = renderDayCopy(ctx, { mode: 'main', targetSessionId: null });
+        const sent = await bot.telegram.sendMessage(chatId, text, extra);
+        if (copy) {
+          const oldMessageId = copy.messageId;
+          await DayCheckinModel.update(copy.id, {
+            messageId: sent.message_id,
+            lastAnnouncedEnd: latestEnd,
+            mode: 'main',
+            targetSessionId: null,
+          });
+          // Старую карточку — убрать, чтобы в чате оставалась одна. Удалить
+          // своё сообщение бот может в течение 48 часов; если не вышло —
+          // хотя бы снять с неё кнопки.
+          await bot.telegram.deleteMessage(chatId, oldMessageId).catch(() =>
+            bot.telegram.editMessageReplyMarkup(chatId, oldMessageId, undefined, { inline_keyboard: [] }).catch(() => {}),
+          );
+        } else {
+          await DayCheckinModel.create({ date, userId: member.userId, chatId, messageId: sent.message_id, lastAnnouncedEnd: latestEnd });
+        }
+      } catch (err) {
+        console.error(`Не удалось отправить карточку дня (user ${member.userId}):`, err.message);
+      }
+    }
   }
 }
 
@@ -246,6 +449,7 @@ async function markCheckinMessagesDeleted(bot, sessionId) {
 // (combineDateAndTime) в сравнении с ОДНИМ cutoff — так дата и время
 // физически не могут быть взяты из разных мест.
 async function sendDueCheckins(bot) {
+  if (config.checkinDayCard) return sendDueDayCards(bot);
   const cutoff = nowTz().subtract(5, 'minute');
   const today = dateOnly(cutoff.year(), cutoff.month() + 1, cutoff.date());
   const yesterday = dateOnly(cutoff.year(), cutoff.month() + 1, cutoff.date() - 1);
@@ -317,6 +521,13 @@ module.exports = {
   syncCheckinMessages,
   markCheckinMessagesDeleted,
   sendDueCheckins,
+  DAY_PREFIX,
+  buildDay,
+  loadDayContext,
+  renderDayCopy,
+  refreshDayCards,
+  sendDueDayCards,
+  upcomingToday,
   WIDGET_HTML,
   WIDGET_REASON_KEYS,
   widgetState,
